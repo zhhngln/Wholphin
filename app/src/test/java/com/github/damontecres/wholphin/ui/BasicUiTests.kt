@@ -2,27 +2,42 @@ package com.github.damontecres.wholphin.ui
 
 import android.app.Application
 import android.content.pm.ActivityInfo
+import android.view.KeyEvent
+import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.window.Dialog
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.test.core.app.ApplicationProvider
+import com.github.damontecres.wholphin.R
+import com.github.damontecres.wholphin.ScreensaverDialog
+import com.github.damontecres.wholphin.preferences.AppPreferences
+import com.github.damontecres.wholphin.preferences.updateScreensaverPreferences
 import com.github.damontecres.wholphin.services.ScreensaverService
 import com.github.damontecres.wholphin.services.ScreensaverState
 import com.github.damontecres.wholphin.services.SetupDestination
 import com.github.damontecres.wholphin.services.SetupNavigationManager
 import com.github.damontecres.wholphin.test.TestActivity
+import com.github.damontecres.wholphin.ui.components.ScreensaverItem
 import com.github.damontecres.wholphin.ui.setup.SwitchServerContent
 import com.github.damontecres.wholphin.ui.setup.SwitchServerViewModel
 import com.github.damontecres.wholphin.ui.theme.WholphinTheme
@@ -30,14 +45,17 @@ import com.github.damontecres.wholphin.util.LoadingState
 import com.github.damontecres.wholphin.util.WholphinDispatchers
 import com.github.damontecres.wholphin.util.configure
 import com.github.damontecres.wholphin.util.reset
+import dagger.hilt.android.testing.BindValue
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import dagger.hilt.android.testing.HiltTestApplication
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verifyOrder
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import org.jellyfin.sdk.Jellyfin
 import org.jellyfin.sdk.api.client.ApiClient
 import org.jellyfin.sdk.api.client.extensions.authenticationApi
@@ -58,6 +76,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 import javax.inject.Inject
 
 @HiltAndroidTest
@@ -95,7 +114,12 @@ class BasicUiTests {
     @Inject
     lateinit var setupNavigationManager: SetupNavigationManager
 
-    lateinit var screensaverService: ScreensaverService
+    @BindValue
+    @JvmField
+    val screensaverService = mockk<ScreensaverService>(relaxed = true)
+
+    private val idle = ScreensaverState(enabled = false, enabledTemp = false, active = false, paused = false)
+    private val screensaverState = MutableStateFlow(idle)
 
     lateinit var switchServerViewModel: SwitchServerViewModel
 
@@ -107,17 +131,7 @@ class BasicUiTests {
         WholphinDispatchers.configure(TestModule.testDispatcher)
 
         hiltRule.inject()
-        screensaverService = mockk(relaxed = true)
-        every { screensaverService.state } returns
-            MutableStateFlow(
-                ScreensaverState(
-                    false,
-                    false,
-                    false,
-                    false,
-                ),
-            )
-
+        every { screensaverService.state } returns screensaverState
         every { jellyfin.createApi(any(), any(), any(), any(), any()) } returns api
         every { jellyfin.discovery } returns discovery
     }
@@ -126,6 +140,77 @@ class BasicUiTests {
     @After
     fun tearDown() {
         WholphinDispatchers.reset()
+    }
+
+    @Test
+    fun test_screensaver_dismisses_over_open_dialog() {
+        val options = showOptionsDialog()
+        composeTestRule.runOnIdle { screensaverState.value = idle.copy(enabled = true, active = true) }
+        val placeholder = composeTestRule.activity.getString(R.string.no_results)
+        composeTestRule.onNode(hasText(placeholder) and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        val screensaver = composeTestRule.runOnIdle { ShadowDialog.getLatestDialog() }
+        Assert.assertNotSame(options, screensaver)
+        composeTestRule.runOnIdle {
+            Assert.assertTrue(screensaver.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER)))
+        }
+        composeTestRule.runOnIdle {
+            Assert.assertTrue(screensaver.isShowing)
+            Assert.assertTrue(screensaver.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER)))
+        }
+        assertOptionsRestored()
+        Assert.assertFalse(screensaver.isShowing)
+        Assert.assertTrue(options.isShowing)
+    }
+
+    @Test
+    fun test_back_dismisses_only_screensaver() {
+        showOptionsDialog()
+        composeTestRule.runOnIdle { screensaverState.value = idle.copy(enabled = true, active = true) }
+        composeTestRule.runOnIdle {
+            val screensaver = ShadowDialog.getLatestDialog() as OnBackPressedDispatcherOwner
+            screensaver.onBackPressedDispatcher.onBackPressed()
+        }
+        assertOptionsRestored()
+    }
+
+    @Test
+    fun test_dim_only_dismisses_on_tap_over_open_dialog() {
+        showOptionsDialog()
+        composeTestRule.runOnIdle { screensaverState.value = idle.copy(dimEnabled = true, dimActive = true) }
+        composeTestRule
+            .onNode(isDialog() and !hasAnyDescendant(hasText("View Options")))
+            .assertIsDisplayed()
+            .performTouchInput { click() }
+        assertOptionsRestored()
+    }
+
+    private fun showOptionsDialog(): android.app.Dialog {
+        every { screensaverService.createItemFlow(any()) } returns flowOf(ScreensaverItem.Empty)
+        every { screensaverService.stop(false) } answers { screensaverState.value = idle }
+        val preferences =
+            AppPreferences.getDefaultInstance().updateScreensaverPreferences {
+                duration = 10_000
+                dimPercent = 50
+            }
+        composeTestRule.setContent {
+            WholphinTheme {
+                Dialog(onDismissRequest = { Assert.fail("The underlying dialog was dismissed") }) {
+                    BasicText("View Options")
+                }
+                ScreensaverDialog(screensaverService, preferences)
+            }
+        }
+
+        return composeTestRule.runOnIdle { ShadowDialog.getLatestDialog() }
+    }
+
+    private fun assertOptionsRestored() {
+        verifyOrder {
+            screensaverService.stop(false)
+            screensaverService.pulse()
+        }
+        composeTestRule.onNodeWithText("View Options").assertIsDisplayed()
+        composeTestRule.onNode(isDialog()).assertIsDisplayed()
     }
 
     /**
